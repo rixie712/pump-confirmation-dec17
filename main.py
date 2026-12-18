@@ -8,6 +8,15 @@ idea in three ways. A coin must qualify in two separate batches
 position has reached 1.6x, a fall to 75% of its peak ratio sells,
 instead of waiting for the full round trip. Stop-loss and time stop
 still free dead slots. Deterministic: no clock, no randomness.
+
+Retry-session revision (2026-12-18, after the transcript check asked
+for a genuine second pass): a coin that confirms while cash is
+temporarily tied up is no longer settled forever, it is retried on a
+later batch while it is still fresh; a coin that has already run past
+3x its creation price before we can buy is skipped as overextended,
+because confirmation at 1.35x was the entry idea, not chasing a
+vertical candle; and stale birth-price records are pruned so the
+per-batch scan stays small over a long window.
 """
 
 import os
@@ -23,6 +32,7 @@ CONFIRM_BATCHES = 2               # must qualify twice before buying
 MIN_TRADES = 18                   # demand must repeat, not spike once
 MIN_REAL_QUOTE = 2_500_000_000    # at least 2.5 real SOL in the curve
 MIN_LIFT_BPS = 13_500             # price at least 1.35x creation price
+MAX_LIFT_BPS = 30_000             # past 3x before entry: overextended, skip
 MAX_AGE_SLOTS = 5_000             # only chase fresh momentum
 TAKE_PROFIT_BPS = 21_000          # sell outright at 2.1x entry price
 TRAIL_ARM_BPS = 16_000            # trailing rule arms at 1.6x
@@ -88,7 +98,8 @@ def qualifies(state, mint, base_quote, base_token):
         return False
     if curve.trades < MIN_TRADES or curve.real_quote_reserves < MIN_REAL_QUOTE:
         return False
-    return lift_bps(curve, base_quote, base_token) >= MIN_LIFT_BPS
+    lift = lift_bps(curve, base_quote, base_token)
+    return MIN_LIFT_BPS <= lift <= MAX_LIFT_BPS
 
 
 def on_batch(state, batch):
@@ -99,6 +110,18 @@ def on_batch(state, batch):
                 int(event["virtual_quote_reserves"]),
                 int(event["virtual_token_reserves"]),
             )
+
+    # Prune birth records that can never qualify again (settled, or
+    # older than the freshness window and not held), so scanning
+    # every known mint each batch stays cheap over 6 hours of creates.
+    for mint in list(birth_price):
+        if mint in state.positions:
+            continue
+        curve = state.curves.get(mint)
+        stale = curve is None or state.slot - (curve.created_slot or state.slot) > MAX_AGE_SLOTS
+        if mint in settled or stale:
+            del birth_price[mint]
+            sightings.pop(mint, None)
 
     orders = exit_orders(state, caps)
     fee = state.tx_fee_lamports()
@@ -125,9 +148,18 @@ def on_batch(state, batch):
         if sightings[mint] < CONFIRM_BATCHES:
             continue
         amount = min(state.max_buy_lamports(mint), STAKE_LAMPORTS)
-        settled.add(mint)
-        if amount < MIN_BUY_LAMPORTS or cash < amount + fee:
+        if amount < MIN_BUY_LAMPORTS:
+            # The curve is too thin for a meaningful fill; that is a
+            # property of the coin, so settle it and move on.
+            settled.add(mint)
             continue
+        if cash < amount + fee:
+            # Cash is only temporarily tied up in other positions.
+            # Keep the confirmation and retry next batch while the
+            # coin is still inside its freshness window, instead of
+            # settling a confirmed coin forever over a timing issue.
+            continue
+        settled.add(mint)
         orders.append({
             "side": "buy",
             "mint": mint,
